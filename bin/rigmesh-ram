@@ -1,0 +1,65 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
+
+use React\EventLoop\Loop;
+use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Ram\Bridge\IscsiBlockServer;
+use Valgorithms\Rigmesh\Ram\Bridge\NbdBlockServer;
+use Valgorithms\Rigmesh\Ram\LocalRamSlab;
+use Valgorithms\Rigmesh\Ram\VirtualRamPool;
+
+$cmd = $argv[1] ?? 'pool-demo';
+
+$slabA = new LocalRamSlab('local-node', 'slab-a', 'Local RAM Slab A', 1_048_576, 4_096, true, null, Provenance::Simulated);
+$slabB = new LocalRamSlab('peer-sim-b', 'slab-b', 'Simulated Peer Slab B', 1_048_576, 4_096, true, null, Provenance::Simulated);
+$pool = new VirtualRamPool('ram-pool-demo', 'Rigmesh Virtual RAM Pool', [$slabA, $slabB], 4_096, 2, null, 8, true, Provenance::Simulated);
+
+if ($cmd === 'serve-nbd') {
+    $size = max(4_096, (int) ($argv[2] ?? 1_048_576));
+    $port = (int) ($argv[3] ?? 10809);
+    $pool->createRegion('swap0', $size);
+    $nbd = new NbdBlockServer($pool, 'swap0', 'rigmesh-ram0');
+    $addr = $nbd->listen("127.0.0.1:{$port}");
+    echo json_encode(['schema' => 'rigmesh.ram.nbd.ready.v1', 'address' => $addr, 'region_bytes' => $size], JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    Loop::run();
+    exit(0);
+}
+
+if ($cmd === 'serve-iscsi') {
+    $size = max(4_096, (int) ($argv[2] ?? 1_048_576));
+    $port = (int) ($argv[3] ?? 3260);
+    $pool->createRegion('swap0', $size);
+    $iscsi = new IscsiBlockServer($pool, 'swap0');
+    $addr = $iscsi->listen("127.0.0.1:{$port}");
+    echo json_encode(['schema' => 'rigmesh.ram.iscsi.ready.v1', 'address' => $addr, 'region_bytes' => $size], JSON_UNESCAPED_SLASHES) . PHP_EOL;
+    Loop::run();
+    exit(0);
+}
+
+$pool->createRegion('demo0', 16_384);
+$sample = str_repeat('RIGMESH-RAM-PAGE-', 300); // 5,100 B spanning 2 pages
+$written = 0;
+$readBack = '';
+$pool->writeRange('demo0', 512, $sample)->then(static function (int $n) use (&$written, $pool, &$readBack, $sample): void {
+    $written = $n;
+    $pool->readRange('demo0', 512, strlen($sample), bypassCache: true)->then(static function (string $bytes) use (&$readBack): void {
+        $readBack = $bytes;
+    });
+});
+
+$report = [
+    'pool' => $pool->descriptor()->toArray(),
+    'bytes_written' => $written,
+    'integrity_verified' => hash_equals(hash('sha256', $sample), hash('sha256', $readBack)),
+];
+$pool->zeroizeAll();
+echo json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
