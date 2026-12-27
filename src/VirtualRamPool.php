@@ -12,6 +12,7 @@ use Valgorithms\Rigmesh\Protocol\Dto\RamPageDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\RamPoolDescriptor;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Protocol\HostDomain;
 
 use function React\Promise\reject;
 use function React\Promise\resolve;
@@ -54,6 +55,7 @@ final class VirtualRamPool
         private readonly bool $compressionEnabled = true,
         private readonly Provenance $provenance = Provenance::Measured,
         private readonly ?OsEnvironment $osEnv = null,
+        private readonly bool $enforceDistinctHostDomains = true,
     ) {
         $this->pageSizeBytes = max(4_096, min(65_536, $pageSizeBytes));
         $this->replicationFactor = max(1, $replicationFactor);
@@ -87,13 +89,25 @@ final class VirtualRamPool
         $used = 0;
         $available = 0;
         $descs = [];
+        /** @var array<string, array{cap: int, used: int}> $domainTotals */
+        $domainTotals = [];
 
         foreach ($this->members as $member) {
             $d = $member->descriptor();
             $descs[] = $d;
-            $total += $d->capacityBytes;
-            $used += $d->usedBytes;
-            $available += $d->availableBytes;
+            $domain = HostDomain::effectiveDomain($d->hostDomain, $member->peerId());
+            if (!isset($domainTotals[$domain])) {
+                $domainTotals[$domain] = ['cap' => 0, 'used' => 0];
+            }
+            $domainTotals[$domain]['cap'] = max($domainTotals[$domain]['cap'], $d->capacityBytes);
+            $domainTotals[$domain]['used'] += $d->usedBytes;
+        }
+
+        foreach ($domainTotals as $dt) {
+            $cappedUsed = min($dt['cap'], $dt['used']);
+            $total += $dt['cap'];
+            $used += $cappedUsed;
+            $available += max(0, $dt['cap'] - $cappedUsed);
         }
 
         $os = $this->osEnv ?? match (PHP_OS_FAMILY) {
@@ -253,20 +267,27 @@ final class VirtualRamPool
 
         $candidates = $this->rankedHealthyMembers(excludePeerIds: []);
         $placed = [];
+        /** @var array<string, true> $usedDomains */
+        $usedDomains = [];
         $oldMeta = $this->pages[$pageKey] ?? null;
         $version = $oldMeta !== null ? $oldMeta->version + 1 : 1;
         $promise = resolve(null);
 
         foreach ($candidates as $member) {
-            $promise = $promise->then(function () use ($member, $pageKey, $encoded, &$placed): PromiseInterface {
+            $promise = $promise->then(function () use ($member, $pageKey, $encoded, &$placed, &$usedDomains): PromiseInterface {
                 if (count($placed) >= $this->replicationFactor) {
+                    return resolve(null);
+                }
+                $domain = $this->memberEffectiveDomain($member);
+                if ($this->enforceDistinctHostDomains && isset($usedDomains[$domain])) {
                     return resolve(null);
                 }
 
                 return $member->putPage($pageKey, $encoded['payload'], $encoded['compressed'], $encoded['raw_size'], $encoded['sha256'])->then(
-                    static function (bool $stored) use ($member, &$placed): void {
+                    static function (bool $stored) use ($member, $domain, &$placed, &$usedDomains): void {
                         if ($stored) {
                             $placed[] = $member->peerId();
+                            $usedDomains[$domain] = true;
                         }
                     },
                     static function (): null {
@@ -569,20 +590,40 @@ final class VirtualRamPool
                 return $this->fetchFromReplicasOrSpill($pageKey, $meta)->then(
                     function (string $raw) use ($source, $pageKey, $peerId, $meta, $remainingPeers, &$migrated, &$spilledCount, &$lost): PromiseInterface {
                         $encoded = PageCodec::encode($raw, $this->compressionEnabled);
+                        $sourceDomain = $this->memberEffectiveDomain($source);
                         $candidates = $this->rankedHealthyMembers([$peerId]);
+                        usort($candidates, function (RamSlabInterface $a, RamSlabInterface $b) use ($sourceDomain): int {
+                            $sameA = $this->memberEffectiveDomain($a) === $sourceDomain ? 1 : 0;
+                            $sameB = $this->memberEffectiveDomain($b) === $sourceDomain ? 1 : 0;
+
+                            return $sameA <=> $sameB;
+                        });
+                        /** @var array<string, true> $existingDomains */
+                        $existingDomains = [];
+                        foreach ($remainingPeers as $remId) {
+                            $remMember = $this->members[$remId] ?? null;
+                            if ($remMember !== null && $remMember->isHealthy()) {
+                                $existingDomains[$this->memberEffectiveDomain($remMember)] = true;
+                            }
+                        }
                         $placed = [];
                         $p = resolve(null);
 
                         foreach ($candidates as $target) {
-                            $p = $p->then(static function () use ($target, $pageKey, $encoded, &$placed): PromiseInterface {
+                            $p = $p->then(function () use ($target, $pageKey, $encoded, &$placed, &$existingDomains): PromiseInterface {
                                 if ($placed !== []) {
+                                    return resolve(null);
+                                }
+                                $domain = $this->memberEffectiveDomain($target);
+                                if ($this->enforceDistinctHostDomains && isset($existingDomains[$domain])) {
                                     return resolve(null);
                                 }
 
                                 return $target->putPage($pageKey, $encoded['payload'], $encoded['compressed'], $encoded['raw_size'], $encoded['sha256'])->then(
-                                    static function (bool $stored) use ($target, &$placed): void {
+                                    static function (bool $stored) use ($target, $domain, &$placed, &$existingDomains): void {
                                         if ($stored) {
                                             $placed[] = $target->peerId();
+                                            $existingDomains[$domain] = true;
                                         }
                                     },
                                     static function (): null {
@@ -749,6 +790,11 @@ final class VirtualRamPool
             PageCodec::zeroize($this->lruCache[$pageKey]);
             unset($this->lruCache[$pageKey]);
         }
+    }
+
+    private function memberEffectiveDomain(RamSlabInterface $member): string
+    {
+        return HostDomain::effectiveDomain($member->descriptor()->hostDomain, $member->peerId());
     }
 
     private static function pageKey(string $regionId, int $pageIndex): string

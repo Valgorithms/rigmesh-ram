@@ -11,6 +11,7 @@ use Valgorithms\Rigmesh\Protocol\Dto\MemoryPressureSample;
 use Valgorithms\Rigmesh\Protocol\Dto\RamSlabDescriptor;
 use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
 use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Protocol\HostDomain;
 
 use function React\Promise\resolve;
 
@@ -36,12 +37,16 @@ final class LocalRamSlab implements RamSlabInterface
         ?MemoryPressureMonitor $pressureMonitor = null,
         private readonly Provenance $provenance = Provenance::Measured,
         private readonly ?OsEnvironment $osEnv = null,
+        ?string $hostDomain = null,
     ) {
         if ($capacityBytes <= 0 || $pageSizeBytes <= 0) {
             throw new InvalidArgumentException('RAM slab capacity and page size must be positive.');
         }
         $this->pressureMonitor = $pressureMonitor ?? new MemoryPressureMonitor();
+        $this->hostDomain = HostDomain::normalize($hostDomain);
     }
+
+    private readonly ?string $hostDomain;
 
     public function peerId(): string
     {
@@ -201,6 +206,7 @@ final class LocalRamSlab implements RamSlabInterface
             peerId: $this->peerId,
             provenance: $this->provenance,
             osEnv: $os,
+            hostDomain: $this->hostDomain,
         );
     }
 
